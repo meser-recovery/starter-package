@@ -35,15 +35,29 @@ jobs:
         run: npm --prefix gateway/audio-archive test
       - name: Run frontend Node safety suite
         run: node --test tests/safety/*.test.mjs
+      - name: Fetch and verify pinned FFmpeg package snapshot
+        run: gateway/audio-archive/tools/prepare-ffmpeg-snapshot.sh
       - name: Build and verify the canonical pinned FFmpeg toolchain
         run: |
           toolchain_image="meser-service-gateway:${GITHUB_SHA}"
-          docker build --platform linux/amd64 --build-arg SOURCE_SHA="$GITHUB_SHA" -t "$toolchain_image" gateway/audio-archive
-          test "$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$toolchain_image")" = "$GITHUB_SHA"
-          docker run --rm --platform linux/amd64 \
-            --env-file "$PWD/gateway/audio-archive/ffmpeg-toolchain.env" \
-            --entrypoint node "$toolchain_image" tools/verify-ffmpeg-toolchain.mjs
+          for candidate in "$toolchain_image" "${toolchain_image}-second"; do
+            docker build --no-cache --platform linux/amd64 --build-arg SOURCE_SHA="$GITHUB_SHA" -t "$candidate" gateway/audio-archive
+            test "$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$candidate")" = "$GITHUB_SHA"
+            docker run --rm --platform linux/amd64 --network none \
+              --env-file "$PWD/gateway/audio-archive/ffmpeg-toolchain.env" \
+              --entrypoint node "$candidate" tools/verify-ffmpeg-toolchain.mjs
+          done
           printf 'S10A_TOOLCHAIN_IMAGE=%s\n' "$toolchain_image" >>"$GITHUB_ENV"
+      - name: Reject incomplete FFmpeg package snapshot
+        run: tests/safety/s10a_ffmpeg_snapshot_missing_package.sh
+      - name: Run native pinned waveform suite on Linux amd64
+        run: |
+          test "$(uname -m)" = x86_64
+          docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+            -v "$PWD:/repo:ro" -w /repo \
+            --env-file "$PWD/gateway/audio-archive/ffmpeg-toolchain.env" \
+            --entrypoint node "$S10A_TOOLCHAIN_IMAGE" \
+            --test gateway/audio-archive/test/waveform.test.mjs
       - name: Exercise realistic three-track Archive waveform load
         run: |
           fixture_dir="$RUNNER_TEMP/s10a realistic waveform fixture"

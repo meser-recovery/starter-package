@@ -105,3 +105,5 @@ runtime keys, recovers them from `secrets.age`, and decrypts the same canonical
 fixture; the Docker case additionally proves the actual non-root mount. The
 fixture also tests CAS conflict, interrupted rotation, wrong/missing keys,
 tampered tag, safe DTOs and unaffected legacy listing. It uses no real account.
+
+For rebuilding Gateway from source when the snapshot Release is unavailable, use the verified backup procedure in [FFMPEG-SNAPSHOT.md](../../FFMPEG-SNAPSHOT.md). Restoring existing reviewed image archives does not require a build.
