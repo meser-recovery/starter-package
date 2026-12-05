@@ -402,3 +402,46 @@ test('A repository conflict can be retried only after canonical reconciliation w
   assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 2);
   assert.equal(repository.commits.filter(c => c.message.startsWith('Reserve speaker version')).length, 1);
 });
+
+test('terminal Speaker attempts release only after exact canonical confirmation, and a discarded version stays burned', async () => {
+  const { terminalSpeakerAttempt } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { domain, session } = await fixture();
+  const projectState = projectStates.get(session.id);
+  const save = saveBody(session, Buffer.from('0123456789'), `${KEY}:terminal-discard`);
+  const started = await domain.beginSpeakerPublication(session.id, save.body);
+  await domain.uploadSpeakerPart(started.transactionId, OUTPUT_BLOB, 1, save.chunks[0], sha(save.chunks[0]), `${KEY}:terminal-part`);
+  const candidate = { sessionId: session.id, sourceSessionRevision: session.revision, candidateFingerprint: save.body.plan.recipe.candidateFingerprint,
+    sizeBytes: save.body.plan.sizeBytes, sha256: save.body.plan.sha256 };
+  const attempt = { session, draft: { draftRevision: projectState.draftRevision }, projectState, candidate,
+    key: save.body.idempotencyKey, plan: save.body.plan };
+  const gateway = { speakerSaveJob: id => domain.getSpeakerPublication(id) };
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).terminal, false);
+  assert.equal((await terminalSpeakerAttempt({ speakerSaveJob: async () => { throw new Error('unknown'); } }, attempt)).unknown, true);
+  const mismatched = { ...attempt, candidate: { ...candidate, sha256: 'f'.repeat(64) } };
+  assert.equal((await terminalSpeakerAttempt(gateway, mismatched)).unknown, true);
+  await domain.cancelSpeakerPublication(started.transactionId, { idempotencyKey: `${KEY}:terminal-explicit-discard` }, true);
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).job.state, 'discarded');
+  assert.equal((await terminalSpeakerAttempt(gateway, { ...attempt, transactionId: started.transactionId, key: `${KEY}:adopted-different-key` })).terminal, true);
+  let latest = await domain.getSession(session.id);
+  latest = await saveCurrentProject(domain, latest, `${KEY}:new-after-discard`);
+  const next = saveBody(latest, Buffer.from('new-result'), `${KEY}:next-after-discard`, '99999999-9999-4999-8999-999999999999', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  const newJob = await domain.beginSpeakerPublication(session.id, next.body);
+  assert.equal(newJob.reservedVersion, 2);
+  assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 3);
+});
+
+test('terminal Speaker completion on a different workflow releases only the matching attempt', async () => {
+  const { terminalSpeakerAttempt } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { domain, session } = await fixture();
+  const projectState = projectStates.get(session.id);
+  const { save, started } = await beginUploadedSpeakerSave(domain, session, `${KEY}:terminal-finalize`);
+  const candidate = { sessionId: session.id, sourceSessionRevision: session.revision, candidateFingerprint: save.body.plan.recipe.candidateFingerprint,
+    sizeBytes: save.body.plan.sizeBytes, sha256: save.body.plan.sha256 };
+  const attempt = { session, draft: { draftRevision: projectState.draftRevision }, projectState, candidate,
+    key: save.body.idempotencyKey, plan: save.body.plan, transactionId: started.transactionId };
+  await domain.recoverIncomplete(started.transactionId, 'resume');
+  const result = await terminalSpeakerAttempt({ speakerSaveJob: id => domain.getSpeakerPublication(id) }, attempt);
+  assert.equal(result.terminal, true);
+  assert.equal(result.job.state, 'finalized');
+  assert.equal(result.job.reservedVersion, 1);
+});

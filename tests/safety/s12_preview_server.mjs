@@ -16,7 +16,7 @@ import { ZoomArchive } from '../../gateway/audio-archive/src/zoom-archive.mjs';
 import { encryptSettings, SETTINGS_PATH, connectionFingerprint } from '../../gateway/audio-archive/src/settings.mjs';
 import { A, B, CONNECTION, SyntheticZoom, SyntheticArchiveRepository } from '../../gateway/audio-archive/test/s12-fixtures.mjs';
 const port = Number(process.argv[2] || 4173);
-const origin = process.argv[3] || `http://localhost:${port}`;
+let origin = process.argv[3] || `http://localhost:${port}`;
 const frontend = resolve(import.meta.dirname, "../../service/frontend");
 const secret = "synthetic-preview-session-secret-0001";
 const previewCookie = "meser_preview_service_session";
@@ -217,4 +217,10 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-server.listen(port, "127.0.0.1", () => console.log(`S12 synthetic in-memory preview listening at ${origin}`));
+server.listen(port, "127.0.0.1", () => {
+  if (port === 0 && !process.argv[3]) {
+    origin = `http://localhost:${server.address().port}`;
+    config.allowedOrigin = origin;
+  }
+  console.log(`S12 synthetic in-memory preview listening at ${origin}`);
+});

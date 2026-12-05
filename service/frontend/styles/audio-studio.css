@@ -963,6 +963,7 @@
 .audio-studio[data-editing] #source-session-results,
 .audio-studio[data-editing] .legacy-archive,
 .audio-studio[data-editing] > .site-footer { display:none; }
+.audio-studio[data-editing="speaker"] #source-session-recovery-list:not([hidden]) { display:block; }
 .audio-studio[data-editing] .audio-editor-main { min-height:100dvh; padding:0; background:#fff; }
 .audio-studio[data-editing] .audio-editor-content { width:100%; max-width:none; min-height:100dvh; padding:0; }
 

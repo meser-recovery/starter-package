@@ -30,14 +30,39 @@ export function speakerRecoveryBinding(operation, context = {}) {
     (!operation.candidateFingerprint || candidate.candidateFingerprint === operation.candidateFingerprint));
   return { belongs, exactCandidate };
 }
+export async function speakerAttemptTransactionId(attempt) {
+  if (attempt.transactionId) return attempt.transactionId;
+  if (!attempt.plan || !attempt.key) return null;
+  const hex = (await sha256Hex(`publication:speaker:${attempt.session.id}:${attempt.key}`)).slice(0, 32).split('');
+  hex[12] = '5'; hex[16] = ['8', '9', 'a', 'b'][Number.parseInt(hex[16], 16) & 3];
+  return `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex.slice(12, 16).join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20).join('')}`;
+}
+
+function speakerJobMatchesAttempt(job, attempt) {
+  const { session, draft, projectState, candidate } = attempt;
+  const linked = job?.projectState;
+  return Boolean(job?.sessionId === session.id && job.workflow === 'speaker' &&
+    job.candidateFingerprint === candidate.candidateFingerprint && job.sizeBytes === candidate.sizeBytes && job.sha256 === candidate.sha256 &&
+    job.sourceSessionRevision === candidate.sourceSessionRevision && linked && linked.sessionId === projectState.sessionId &&
+    linked.draftRevision === draft.draftRevision && linked.stateFingerprint === projectState.stateFingerprint);
+}
+
+// A missing or unreadable job is ambiguous: a reservation may still be in flight.
+export async function terminalSpeakerAttempt(gateway, attempt) {
+  const id = await speakerAttemptTransactionId(attempt);
+  if (!id) return { terminal: false, unstarted: true };
+  let job;
+  try { job = await gateway.speakerSaveJob(id); } catch { return { terminal: false, unknown: true }; }
+  if (job.transactionId !== id || !speakerJobMatchesAttempt(job, attempt)) return { terminal: false, unknown: true };
+  return { terminal: ['finalized', 'discarded'].includes(job.state), job };
+}
+
 // Reconcile with canonical attention and job records before starting a save.
 export async function reconcileSpeakerAttempt(gateway, attempt) {
-  const { session, draft, projectState, candidate } = attempt;
+  const { session, draft, candidate } = attempt;
   let own = null;
-  if (attempt.plan && attempt.key) {
-    const hex = (await sha256Hex(`publication:speaker:${session.id}:${attempt.key}`)).slice(0, 32).split('');
-    hex[12] = '5'; hex[16] = ['8', '9', 'a', 'b'][Number.parseInt(hex[16], 16) & 3];
-    const id = `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex.slice(12, 16).join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20).join('')}`;
+  const id = await speakerAttemptTransactionId(attempt);
+  if (id) {
     try { own = await gateway.speakerSaveJob(id); } catch (error) { if (error.status !== 404) throw error; }
   }
   const attention = await gateway.listAttention({ refresh: true });
@@ -47,11 +72,7 @@ export async function reconcileSpeakerAttempt(gateway, attempt) {
   if (own || active.length) {
     if (own && active.length && own.transactionId !== active[0].transactionId) throw Object.assign(new Error('Обнаружено другое незавершённое сохранение. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
     const job = own || await gateway.speakerSaveJob(active[0].transactionId);
-    const linked = job.projectState;
-    if (job.sessionId !== session.id || job.workflow !== 'speaker' || !['uploading', 'cancelled', 'finalizing', 'finalized'].includes(job.state) ||
-        job.candidateFingerprint !== candidate.candidateFingerprint || job.sizeBytes !== candidate.sizeBytes || job.sha256 !== candidate.sha256 ||
-        job.sourceSessionRevision !== candidate.sourceSessionRevision || !linked || linked.sessionId !== projectState.sessionId ||
-        linked.draftRevision !== draft.draftRevision || linked.stateFingerprint !== projectState.stateFingerprint) {
+    if (!speakerJobMatchesAttempt(job, attempt) || !['uploading', 'cancelled', 'finalizing', 'finalized'].includes(job.state)) {
       throw Object.assign(new Error('Незавершённое сохранение относится к другому результату или его идентичность не подтверждена. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
     }
     if (job.state !== 'finalized' && (current.revision !== job.reservedSessionRevision || current.workflows.speaker.currentDraft?.revision !== draft.draftRevision)) {
