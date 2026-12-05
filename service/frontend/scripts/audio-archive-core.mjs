@@ -47,12 +47,39 @@ function speakerJobMatchesAttempt(job, attempt) {
     linked.draftRevision === draft.draftRevision && linked.stateFingerprint === projectState.stateFingerprint);
 }
 
+// Only these structured reservation responses are emitted before the server commits
+// a reservation. A prior uncertain submission of this key remains uncertain.
+const definiteReservationRejections = new Set([
+  'canonical_changed', 'repository_conflict', 'speaker_save_active', 'draft_changed',
+  'provenance_stale', 'source_mismatch', 'draft_mismatch', 'project_state_mismatch',
+  'project_state_required', 'output_identity_in_use', 'session_archived', 'sources_unavailable'
+]);
+export function isDefiniteSpeakerReservationRejection(error) {
+  return error?.status === 409 && definiteReservationRejections.has(error.code);
+}
+
+async function rejectedAttemptHasNoConsequences(gateway, attempt, id) {
+  if (!definiteReservationRejections.has(attempt.definiteReservationRejection) || attempt.uncertainReservation || attempt.transactionId) return false;
+  try {
+    const before = await gateway.listAttention({ refresh: true });
+    try { await gateway.speakerSaveJob(id); return false; }
+    catch (error) { if (error?.status !== 404) return false; }
+    const after = await gateway.listAttention({ refresh: true });
+    const active = result => result.transactions.some(item => item.kind === 'publication' && item.workflow === 'speaker' && item.sessionId === attempt.session.id);
+    return Boolean(before.snapshot && before.snapshot === after.snapshot && !active(before) && !active(after));
+  } catch { return false; }
+}
+
 // A missing or unreadable job is ambiguous: a reservation may still be in flight.
 export async function terminalSpeakerAttempt(gateway, attempt) {
   const id = await speakerAttemptTransactionId(attempt);
   if (!id) return { terminal: false, unstarted: true };
   let job;
-  try { job = await gateway.speakerSaveJob(id); } catch { return { terminal: false, unknown: true }; }
+  try { job = await gateway.speakerSaveJob(id); }
+  catch (error) {
+    if (error?.status === 404 && await rejectedAttemptHasNoConsequences(gateway, attempt, id)) return { terminal: true, rejected: true };
+    return { terminal: false, unknown: true };
+  }
   if (job.transactionId !== id || !speakerJobMatchesAttempt(job, attempt)) return { terminal: false, unknown: true };
   return { terminal: ['finalized', 'discarded'].includes(job.state), job };
 }

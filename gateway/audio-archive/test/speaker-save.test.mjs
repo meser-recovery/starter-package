@@ -445,3 +445,33 @@ test('terminal Speaker completion on a different workflow releases only the matc
   assert.equal(result.job.state, 'finalized');
   assert.equal(result.job.reservedVersion, 1);
 });
+
+test('a definitively rejected reservation is releasable only after stable canonical absence', async () => {
+  const { terminalSpeakerAttempt, isDefiniteSpeakerReservationRejection } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { session } = await fixture();
+  const attempt = { session, key: `${KEY}:definite-absence`, plan: {}, definiteReservationRejection: 'canonical_changed' };
+  let head = 'same-head', transactions = [], reads = 0, jobReads = 0;
+  const gateway = {
+    speakerSaveJob: async () => { jobReads++; throw Object.assign(new Error('not found'), { status: 404 }); },
+    listAttention: async () => { reads++; return { snapshot: head, transactions }; }
+  };
+  assert.equal(isDefiniteSpeakerReservationRejection({ status: 409, code: 'canonical_changed' }), true);
+  assert.equal(isDefiniteSpeakerReservationRejection({ status: 409, code: 'idempotency_mismatch' }), false);
+  assert.equal(isDefiniteSpeakerReservationRejection({ status: 409 }), false);
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).rejected, true);
+  assert.equal(reads, 2);
+  assert.equal(jobReads, 2);
+  const unknown = await terminalSpeakerAttempt(gateway, { ...attempt, uncertainReservation: true });
+  assert.equal(unknown.unknown, true);
+  assert.equal((await terminalSpeakerAttempt(gateway, { ...attempt, definiteReservationRejection: 'unrecognized' })).unknown, true);
+  const withoutProof = await terminalSpeakerAttempt(gateway, { ...attempt, definiteReservationRejection: null });
+  assert.equal(withoutProof.unknown, true);
+  transactions = [{ kind: 'publication', workflow: 'speaker', sessionId: session.id }];
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).unknown, true);
+  transactions = [];
+  reads = 0;
+  gateway.listAttention = async () => ({ snapshot: ++reads === 1 ? 'old' : 'new', transactions });
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).unknown, true);
+  gateway.listAttention = async () => { throw new Error('unavailable'); };
+  assert.equal((await terminalSpeakerAttempt(gateway, attempt)).unknown, true);
+});

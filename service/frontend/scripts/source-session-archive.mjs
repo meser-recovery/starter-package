@@ -2,7 +2,7 @@ import { contextActions } from "./audio-actions.mjs";
 import { defaultSpeakerPayload } from "./speaker-editor-core.mjs";
 import { RECONNECT_MESSAGE, canonicalSourceDuration, localSourceContext, bindLocalPayload, projectProjection, rebaseRecordingEnd, ingestSpeakerRecoverySources, ProjectSave } from "./audio-project.mjs";
 import { eligible, parseEditorIntent, mergeSessions, recoveryPolicy, deletionImpact, pageItems, speakerRecoveryBinding,
-  reconcileSpeakerAttempt, terminalSpeakerAttempt, createSpeakerRecoveryAttempt, recoveryContinuationRequest } from './audio-archive-core.mjs';
+  reconcileSpeakerAttempt, terminalSpeakerAttempt, isDefiniteSpeakerReservationRejection, createSpeakerRecoveryAttempt, recoveryContinuationRequest } from './audio-archive-core.mjs';
 import { AudioArchiveGateway, createSpeakerSavePlan, validateSessionManifest, validateSpeakerOutput, verifyLocalSourceAttachment, reconstructAnnouncementOutput, reconstructSpeakerOutput, prepareRemoteSourceBatch, remoteSourceFingerprint } from "./audio-archive-client.mjs";
 import { ServiceSessionController } from "./service-session.mjs";
 import { AudioFileSelection, validateAudioSelection, recordedTimestamp, renderAudioSelection, ingestionSessionId, sameFileReferences, prepareLocalIngestionSelection } from './audio-file-selection.mjs';
@@ -736,7 +736,7 @@ async function releaseTerminalSpeakerAttempt(sessionId, expectedTransactionId = 
   const attempt = state.speakerSaveAttempts.get(sessionId);
   if (!attempt) return false;
   const result = await terminalSpeakerAttempt(gateway, attempt);
-  if (!result.terminal || (expectedTransactionId && result.job.transactionId !== expectedTransactionId)) return false;
+  if (!result.terminal || (expectedTransactionId && result.job?.transactionId !== expectedTransactionId)) return false;
   // Keep a stale completion from deleting a newer attempt created while this read was pending.
   if (state.speakerSaveAttempts.get(sessionId)?.key !== attempt.key) return false;
   state.speakerSaveAttempts.delete(sessionId);
@@ -820,7 +820,7 @@ async function submitSpeakerSave(event) {
   speakerId("save-cancel").textContent = "Отменить передачу";
   speakerId("save-progress").hidden = false;
   speakerId("save-progress").value = 0;
-  let completed = false;
+  let completed = false, savePhase = null;
   try {
     const phaseText = { preparing: "Подготовка точных частей результата…", reserving: "Резервирование версии…",
       uploading: "Передача частей…", verifying: "Проверка целостности и финализация…", saved: "Сохранено." };
@@ -855,7 +855,7 @@ async function submitSpeakerSave(event) {
       recipe, preparedPlan: immutable.plan,
       idempotencyKey: state.speakerSaveKey,
       signal: state.speakerSaveController.signal,
-      onPhase: (phase) => { speakerId("save-status").textContent = phaseText[phase]; },
+      onPhase: (phase) => { savePhase = phase; speakerId("save-status").textContent = phaseText[phase]; },
       onStarted: (job) => {
         immutable.transactionId = job.transactionId;
         state.speakerSaveAttempts.set(immutable.session.id, immutable);
@@ -878,8 +878,12 @@ async function submitSpeakerSave(event) {
     await refreshSessions();
     setTimeout(() => speakerId("save-dialog").close(), 600);
   } catch (error) {
-    if (error?.status === 409) immutable.rejected = error.code || "conflict";
     const transactionId = state.speakerSaveTransactionId;
+    if (savePhase === "reserving" && !transactionId) {
+      if (isDefiniteSpeakerReservationRejection(error) && !immutable.uncertainReservation) immutable.definiteReservationRejection = error.code;
+      else { immutable.uncertainReservation = true; delete immutable.definiteReservationRejection; }
+    }
+    if (error?.status === 409) immutable.rejected = error.code || "conflict";
     if (error?.name === "AbortError" && transactionId) {
       try { await gateway.cancelSpeakerSave(transactionId); } catch { /* authoritative read below */ }
     }

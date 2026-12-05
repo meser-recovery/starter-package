@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic loopback-only Speaker retry through the real editor and Gateway."""
 import io
+import hashlib
 import math
 import os
 import struct
@@ -213,8 +214,106 @@ def run_lifecycle(base, scenario):
         print(f'Speaker lifecycle {scenario}: PASS')
         browser.close()
 
+def run_definite_rejection(base, prior_unknown=False):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context()
+        page = context.new_page()
+        errors, events = [], {'begins': 0, 'status': None, 'body': None}
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        def intercept(route):
+            request = route.request
+            path = urlparse(request.url).path
+            assert urlparse(request.url).netloc == urlparse(base).netloc
+            if request.method == 'POST' and path.endswith('/outputs/speaker/saves'):
+                events['begins'] += 1
+                if prior_unknown and events['begins'] == 1:
+                    route.abort('failed'); return
+                if events['begins'] == (2 if prior_unknown else 1):
+                    events['body'] = request.post_data_json
+                    session_id = path.split('/')[3]
+                    other = browser.new_context()
+                    assert other.request.post(base + '/v1/session/login', headers={'Origin': base},
+                                              data={'password': 'local-test-password'}).ok
+                    csrf = other.request.get(base + '/v1/session').json()['csrfToken']
+                    current = other.request.get(base + '/v1/source-sessions/' + session_id).json()
+                    changed = other.request.patch(base + '/v1/source-sessions/' + session_id,
+                        headers={'Origin': base, 'X-CSRF-Token': csrf}, data={'expectedRevision': current['revision'],
+                        'patch': {'title': 'Synthetic concurrent change'}, 'idempotencyKey': 'synthetic-definite-conflict'})
+                    assert changed.ok, changed.text()
+                    response = route.fetch()
+                    events['status'] = response.status
+                    assert response.status == 409 and response.json()['code'] == 'canonical_changed', response.text()
+                    route.fulfill(response=response)
+                    other.close()
+                    return
+            route.continue_()
+        context.route('http**/*', intercept)
+        seed = context.request.post(base + '/__test/s13-seed?n=1&audio=3').json()
+        page.goto(base + '/login?return=%2FAudio-Editor.html')
+        page.locator('#admin-password').fill('local-test-password')
+        page.locator('#admin-access-form button[type=submit]').click()
+        page.wait_for_url('**/Audio-Editor.html')
+        page.locator('#source-session-mode-archive').click()
+        page.locator('#source-session-recent').click()
+        page.locator(f'[data-session-id="{seed["primary"]}"]').get_by_role('button', name='Выбрать', exact=True).click()
+        page.locator('#open-local-speaker').click()
+        page.wait_for_function("!document.getElementById('speaker-editor-save').disabled", timeout=60000)
+        page.locator('#speaker-editor-save').click()
+        page.wait_for_function("document.getElementById('speaker-editor-status').textContent==='Все изменения сохранены'", timeout=60000)
+        page.locator('#speaker-editor-render').click()
+        page.wait_for_function("!document.getElementById('speaker-editor-archive-save').disabled", timeout=120000)
+        page.locator('#speaker-editor-archive-save').click()
+        page.locator('#speaker-editor-save-submit').click()
+        page.wait_for_function("document.getElementById('speaker-editor-save-cancel').textContent==='Закрыть'", timeout=60000)
+        if prior_unknown:
+            assert events['begins'] == 1 and events['status'] is None
+            page.locator('#speaker-editor-save-submit').click()
+            page.wait_for_function("document.getElementById('speaker-editor-save-cancel').textContent==='Закрыть'", timeout=60000)
+        assert events['status'] == 409 and events['begins'] == (2 if prior_unknown else 1)
+        key = events['body']['idempotencyKey']
+        digest = list(hashlib.sha256(f"publication:speaker:{seed['primary']}:{key}".encode()).hexdigest()[:32])
+        digest[12] = '5'; digest[16] = '89ab'[int(digest[16], 16) & 3]
+        raw = ''.join(digest)
+        job_id = f'{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}'
+        assert context.request.get(base + '/v1/speaker-saves/' + job_id).status == 404
+        assert not [t for t in context.request.get(base + '/v1/archive-attention').json()['transactions']
+                    if t['sessionId'] == seed['primary'] and t['workflow'] == 'speaker']
+        page.locator('#speaker-editor-save-cancel').click()
+        page.evaluate("""async id => {const session=await (await fetch('/v1/source-sessions/'+id)).json();
+            (await import('./scripts/speaker-editor.mjs')).updateSpeakerSession(session);} """, seed['primary'])
+        page.locator('.speaker-dsp input').first.uncheck()
+        page.locator('#speaker-editor-save').click()
+        page.wait_for_function("document.getElementById('speaker-editor-status').textContent==='Все изменения сохранены'", timeout=60000)
+        page.locator('#speaker-editor-render').click()
+        page.wait_for_function("!document.getElementById('speaker-editor-archive-save').disabled", timeout=120000)
+        page.locator('#speaker-editor-archive-save').click()
+        if prior_unknown:
+            page.wait_for_function("document.getElementById('speaker-editor-archive-unavailable').textContent.includes('незавершённое сохранение')", timeout=30000)
+            assert not page.locator('#speaker-editor-save-dialog').is_visible()
+            assert events['begins'] == 2
+            current = context.request.get(base + '/v1/source-sessions/' + seed['primary']).json()
+            assert current['workflows']['speaker']['nextVersion'] == 1
+            assert len(current['workflows']['speaker']['outputs']) == 0
+            print('Speaker prior uncertain response followed by conflict remains blocked: PASS')
+        else:
+            page.locator('#speaker-editor-save-dialog').wait_for(state='visible', timeout=30000)
+            page.locator('#speaker-editor-save-submit').click()
+            page.wait_for_function("document.getElementById('speaker-editor-save-status').textContent.includes('сохранена')", timeout=120000)
+            assert 'Версия 1' in page.locator('#speaker-editor-save-status').inner_text()
+            assert events['begins'] == 2
+            current = context.request.get(base + '/v1/source-sessions/' + seed['primary']).json()
+            assert current['workflows']['speaker']['nextVersion'] == 2
+            assert len(current['workflows']['speaker']['outputs']) == 1
+            print('Speaker definitive pre-reservation conflict, canonical absence and new candidate: PASS')
+        assert context.request.get(base + '/v1/speaker-saves/' + job_id).status == 404
+        assert not errors, errors
+        browser.close()
+
 if __name__ == '__main__':
-    for scenario in ('retry', 'discard', 'resume', 'external', 'unknown'):
+    for scenario in ('retry', 'discard', 'resume', 'external', 'unknown', 'definite', 'unknown_then_conflict'):
         with synthetic_preview() as base:
             if scenario == 'retry': run_retry(base)
+            elif scenario == 'definite': run_definite_rejection(base)
+            elif scenario == 'unknown_then_conflict': run_definite_rejection(base, prior_unknown=True)
             else: run_lifecycle(base, scenario)
