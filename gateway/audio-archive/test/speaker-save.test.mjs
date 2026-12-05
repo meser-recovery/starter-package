@@ -289,3 +289,116 @@ test("Speaker series deletion removes only its recipes and assets while retainin
   }
   assert.equal(repository.releases.get(1).assets.some((asset) => asset.name.startsWith(`blob-${IDS.blob}`)), true);
 });
+
+test("Speaker lost reservation response and interrupted upload reconcile the original version with exact project lineage", async () => {
+  const { AudioArchiveGateway, createSpeakerSavePlan } = await import('../../../service/frontend/scripts/audio-archive-client.mjs');
+  const { reconcileSpeakerAttempt } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { domain, repository, session: initial } = await fixture();
+  let session = initial;
+  for (let i = 0; i < 3; i++) session = await domain.updateMetadata(session.id, { expectedRevision: session.revision,
+    patch: { title: `Speaker ${i}` }, idempotencyKey: `${KEY}:metadata:${i}` });
+  for (let i = 2; i <= 7; i++) session = await saveCurrentProject(domain, session, `${KEY}:project:${i}`);
+  assert.equal(session.revision, 11);
+  assert.equal(session.workflows.speaker.currentDraft.revision, 7);
+  const projectState = projectStates.get(session.id);
+  const bytes = Buffer.from('0123456789');
+  const blob = new Blob([bytes], { type: 'audio/mpeg' });
+  const recipe = saveBody(session, bytes).body.plan.recipe;
+  const key = `${KEY}:lost-response`;
+  const plan = await createSpeakerSavePlan(blob, recipe, 4, { idempotencyKey: key });
+  const candidate = { sessionId: session.id, sourceSessionRevision: 11, draftRevision: 7,
+    candidateFingerprint: recipe.candidateFingerprint, sha256: plan.sha256, sizeBytes: blob.size, blob };
+  const attempt = { session, draft: { draftRevision: 7 }, projectState, candidate, key, plan };
+  const gateway = new AudioArchiveGateway('https://isolated.test', async () => { throw new Error('unexpected fetch'); });
+  gateway.speakerProjectHistoryVersion = 1;
+  let dropReply = true, interruptPart = 2, beginCalls = 0;
+  gateway.getSession = id => domain.getSession(id);
+  gateway.listAttention = () => domain.listAttention();
+  gateway.speakerSaveJob = id => domain.getSpeakerPublication(id);
+  gateway.request = async (path, options = {}) => {
+    if (path.endsWith('/outputs/speaker/saves')) {
+      beginCalls++;
+      const result = await domain.beginSpeakerPublication(session.id, options.body);
+      if (dropReply) { dropReply = false; throw new TypeError('simulated lost reservation reply'); }
+      return result;
+    }
+    let match = path.match(/^\/v1\/speaker-saves\/([^/]+)\/blobs\/([^/]+)\/parts\/(\d+)$/);
+    if (match) {
+      const part = Number(match[3]);
+      if (part === interruptPart) throw new TypeError('simulated interruption');
+      const partBytes = Buffer.from(await options.body.arrayBuffer());
+      return domain.uploadSpeakerPart(match[1], match[2], part, partBytes, options.headers['X-Part-SHA256'], options.headers['Idempotency-Key']);
+    }
+    match = path.match(/^\/v1\/speaker-saves\/([^/]+)\/finalize$/);
+    if (match) return domain.finalizeSpeakerPublication(match[1]);
+    throw new Error(`unexpected route ${path}`);
+  };
+  await assert.rejects(() => gateway.saveSpeaker({ sessionId: session.id, expectedRevision: 11, expectedDraftRevision: 7,
+    blob, recipe, idempotencyKey: key, preparedPlan: plan }), /lost reservation reply/);
+  assert.equal((await domain.getSession(session.id)).revision, 12);
+  assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 2);
+  let { job } = await reconcileSpeakerAttempt(gateway, attempt);
+  assert.equal(job.reservedVersion, 1);
+  assert.deepEqual(job.uploadedPartNumbers, []);
+  const identity = { sessionId: session.id, projectState, sourceSessionRevision: 11, sha256: plan.sha256 };
+  await assert.rejects(() => gateway.resumeSpeakerSave(job.transactionId, { blob, candidateFingerprint: candidate.candidateFingerprint,
+    expectedIdentity: identity }), /simulated interruption/);
+  job = (await reconcileSpeakerAttempt(gateway, attempt)).job;
+  assert.deepEqual(job.uploadedPartNumbers, [1]);
+  const firstAsset = repository.files.get(`transactions/publish-${job.transactionId}.json`).uploadedParts[0].assetId;
+  await assert.rejects(() => reconcileSpeakerAttempt(gateway, { ...attempt, candidate: { ...candidate, sha256: 'f'.repeat(64) } }), e => e.code === 'speaker_save_different');
+  await assert.rejects(() => reconcileSpeakerAttempt(gateway, { ...attempt, projectState: { ...projectState, stateFingerprint: 'f'.repeat(64) } }), e => e.code === 'speaker_save_different');
+  await assert.rejects(() => gateway.resumeSpeakerSave(job.transactionId, { blob: new Blob(['abcdefghij'], { type: 'audio/mpeg' }),
+    candidateFingerprint: candidate.candidateFingerprint, expectedIdentity: identity }), /точно тот же локальный результат/);
+  interruptPart = 0;
+  const result = await gateway.resumeSpeakerSave(job.transactionId, { blob, candidateFingerprint: candidate.candidateFingerprint, expectedIdentity: identity });
+  assert.equal(result.output.version, 1);
+  assert.equal(result.output.parts[0].assetId, firstAsset);
+  assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 2);
+  assert.equal(beginCalls, 1);
+  assert.equal(repository.commits.filter(c => c.message.startsWith('Reserve speaker version')).length, 1);
+  assert.equal((await reconcileSpeakerAttempt(gateway, attempt)).job.state, 'finalized');
+});
+
+test('Speaker recovery rejects a real concurrent project edit without changing the original save', async () => {
+  const { reconcileSpeakerAttempt } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { domain, session } = await fixture();
+  const state = projectStates.get(session.id);
+  const save = saveBody(session, Buffer.from('0123456789'));
+  const job = await domain.beginSpeakerPublication(session.id, save.body);
+  const current = await domain.getSession(session.id);
+  await domain.saveDraft(session.id, 'speaker', { schemaVersion: 1, expectedDraftRevision: 1,
+    expectedSourceSessionRevision: current.revision, payloadSchema: 'speaker/v1', payload: draftPayload(), idempotencyKey: `${KEY}:other-window` });
+  const gateway = { listAttention: () => domain.listAttention(), getSession: id => domain.getSession(id), speakerSaveJob: id => domain.getSpeakerPublication(id) };
+  const candidate = { sessionId: session.id, sourceSessionRevision: session.revision, candidateFingerprint: save.body.plan.recipe.candidateFingerprint,
+    sizeBytes: save.body.plan.sizeBytes, sha256: save.body.plan.sha256 };
+  await assert.rejects(() => reconcileSpeakerAttempt(gateway, { session, draft: { draftRevision: 1 }, projectState: state, candidate }), e => e.code === 'project_changed');
+  assert.equal((await domain.getSpeakerPublication(job.transactionId)).reservedVersion, 1);
+  assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 2);
+});
+
+test('A repository conflict can be retried only after canonical reconciliation without another key', async () => {
+  const { reconcileSpeakerAttempt } = await import('../../../service/frontend/scripts/audio-archive-core.mjs');
+  const { repository, domain, session } = await fixture();
+  const projectState = projectStates.get(session.id);
+  const save = saveBody(session, Buffer.from('0123456789'), `${KEY}:repository-race`);
+  const candidate = { sessionId: session.id, sourceSessionRevision: session.revision, candidateFingerprint: save.body.plan.recipe.candidateFingerprint,
+    sizeBytes: save.body.plan.sizeBytes, sha256: save.body.plan.sha256 };
+  const attempt = { session, draft: { draftRevision: projectState.draftRevision }, projectState, candidate, rejected: 'repository_conflict' };
+  const gateway = { listAttention: () => domain.listAttention(), getSession: id => domain.getSession(id), speakerSaveJob: id => domain.getSpeakerPublication(id) };
+  const original = repository.commitJson.bind(repository);
+  let inject = true;
+  repository.commitJson = async (head, files, message) => {
+    if (inject && message.startsWith('Reserve speaker version')) {
+      inject = false;
+      await original(head, { 'synthetic-unrelated.json': { value: 1 } }, 'Concurrent unrelated archive update');
+    }
+    return original(head, files, message);
+  };
+  await assert.rejects(() => domain.beginSpeakerPublication(session.id, save.body), e => e.status === 409);
+  assert.equal((await reconcileSpeakerAttempt(gateway, attempt)).job, null);
+  const job = await domain.beginSpeakerPublication(session.id, save.body);
+  assert.equal(job.reservedVersion, 1);
+  assert.equal((await domain.getSession(session.id)).workflows.speaker.nextVersion, 2);
+  assert.equal(repository.commits.filter(c => c.message.startsWith('Reserve speaker version')).length, 1);
+});

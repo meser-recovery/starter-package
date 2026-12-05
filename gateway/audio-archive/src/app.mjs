@@ -353,13 +353,15 @@ export function createApp({ config, domain, zoomArchive = null, waveformService 
     } catch (error) {
       const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
       const safe = status < 500 || error?.name === 'SettingsError' ? error.message : "Внутренняя ошибка шлюза.";
+      const conflictCodes = new Set(["canonical_changed", "repository_conflict", "reserved_session_changed", "integrity_failed", "parts_incomplete", "save_discarded", "idempotency_mismatch", "speaker_save_active", "draft_changed", "provenance_stale", "source_mismatch", "draft_mismatch", "project_state_mismatch", "project_state_required", "output_identity_in_use", "session_archived", "sources_unavailable", "conflict"]);
+      const reasonCode = status === 409 && conflictCodes.has(error?.code) ? error.code : (status === 409 ? "conflict" : null);
       console.error(JSON.stringify({ level: "error", message: "request_failed", requestId, method: request.method, path: url.pathname, status,
-        durationMs: clock() - started, errorType: error?.name || "Error" }));
+        durationMs: clock() - started, errorType: error?.name || "Error", ...(reasonCode ? { reasonCode } : {}) }));
       const headers = error?.retryAfter ? { "Retry-After": String(error.retryAfter) } : {};
       const waveformDiagnostic = error?.name === "WaveformError" ? {
         stage: error.stage || "load", exitStatus: Number.isInteger(error.exitStatus) ? error.exitStatus : null
       } : null;
-      const response = json({ error: safe, requestId,
+      const response = json({ error: safe, requestId, ...(reasonCode ? { code: reasonCode } : {}),
         ...(error instanceof ValidationError && error.details ? { details: error.details } : {}),
         ...(waveformDiagnostic ? { waveformDiagnostic } : {}) }, status, headers);
       return request.headers.get("origin") === config.allowedOrigin ? apiResponse(response, config.allowedOrigin) : response;

@@ -1,4 +1,4 @@
-import { isUuid, validateSessionManifest } from './audio-archive-client.mjs';
+import { isUuid, sha256Hex, validateSessionManifest } from './audio-archive-client.mjs';
 
 export const workflows = Object.freeze({ announcement: 'Анонс-мейкер', speaker: 'Спикерская' });
 const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -30,6 +30,42 @@ export function speakerRecoveryBinding(operation, context = {}) {
     (!operation.candidateFingerprint || candidate.candidateFingerprint === operation.candidateFingerprint));
   return { belongs, exactCandidate };
 }
+// Reconcile with canonical attention and job records before starting a save.
+export async function reconcileSpeakerAttempt(gateway, attempt) {
+  const { session, draft, projectState, candidate } = attempt;
+  let own = null;
+  if (attempt.plan && attempt.key) {
+    const hex = (await sha256Hex(`publication:speaker:${session.id}:${attempt.key}`)).slice(0, 32).split('');
+    hex[12] = '5'; hex[16] = ['8', '9', 'a', 'b'][Number.parseInt(hex[16], 16) & 3];
+    const id = `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex.slice(12, 16).join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20).join('')}`;
+    try { own = await gateway.speakerSaveJob(id); } catch (error) { if (error.status !== 404) throw error; }
+  }
+  const attention = await gateway.listAttention({ refresh: true });
+  const active = attention.transactions.filter(item => item.kind === 'publication' && item.workflow === 'speaker' && item.sessionId === session.id);
+  if (active.length > 1) throw Object.assign(new Error('Обнаружено несколько незавершённых сохранений. Проверьте операции в архиве.'), { code: 'speaker_save_active' });
+  const current = await gateway.getSession(session.id);
+  if (own || active.length) {
+    if (own && active.length && own.transactionId !== active[0].transactionId) throw Object.assign(new Error('Обнаружено другое незавершённое сохранение. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
+    const job = own || await gateway.speakerSaveJob(active[0].transactionId);
+    const linked = job.projectState;
+    if (job.sessionId !== session.id || job.workflow !== 'speaker' || !['uploading', 'cancelled', 'finalizing', 'finalized'].includes(job.state) ||
+        job.candidateFingerprint !== candidate.candidateFingerprint || job.sizeBytes !== candidate.sizeBytes || job.sha256 !== candidate.sha256 ||
+        job.sourceSessionRevision !== candidate.sourceSessionRevision || !linked || linked.sessionId !== projectState.sessionId ||
+        linked.draftRevision !== draft.draftRevision || linked.stateFingerprint !== projectState.stateFingerprint) {
+      throw Object.assign(new Error('Незавершённое сохранение относится к другому результату или его идентичность не подтверждена. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
+    }
+    if (job.state !== 'finalized' && (current.revision !== job.reservedSessionRevision || current.workflows.speaker.currentDraft?.revision !== draft.draftRevision)) {
+      throw Object.assign(new Error('Запись или проект изменились после резервирования. Проверьте состояние проекта и незавершённое сохранение.'), { code: 'project_changed' });
+    }
+    return { job };
+  }
+  if (current.revision !== session.revision || current.workflows.speaker.currentDraft?.revision !== draft.draftRevision) {
+    throw Object.assign(new Error('Запись или проект изменились. Проверьте актуальное состояние и незавершённые сохранения.'), { code: 'project_changed' });
+  }
+  if (attempt.rejected && !['canonical_changed', 'repository_conflict'].includes(attempt.rejected)) throw Object.assign(new Error('Сервер отклонил сохранение. Проверьте причину отказа и состояние архива перед новым действием.'), { code: 'save_rejected' });
+  return { job: null };
+}
+
 export function createSpeakerRecoveryAttempt(session, work, keyFactory = () => crypto.randomUUID()) {
   return { session: structuredClone(session), work, files: null, target: null, controller: null,
     ingestionKey: keyFactory(), continuationKey: keyFactory(), continuationRequest: null };

@@ -17,6 +17,27 @@ const ACCEPTED_ZOOM_RECOVERY = Symbol("accepted Zoom parts recovery");
 function conflict(message = "Canonical state changed; reload and retry") {
   const error = new Error(message);
   error.status = 409;
+  const codes = {
+    "Canonical state changed; reload and retry": "canonical_changed",
+    "Idempotency publication request mismatch": "idempotency_mismatch",
+    "Finish or discard the existing speaker save before starting another": "speaker_save_active",
+    "Announcement draft changed; reload before publication": "draft_changed",
+    "Processor provenance is stale": "provenance_stale",
+    "Processor source provenance does not match Source Session": "source_mismatch",
+    "speaker draft does not match the processed candidate": "draft_mismatch",
+    "Speaker final does not match the current immutable project state": "project_state_mismatch",
+    "Save the Speaker project before creating a new final version": "project_state_required",
+    "Publication output identity is already in use": "output_identity_in_use",
+    "Archived Source Session must be restored before publication": "session_archived",
+    "Source Session audio is unavailable for publication": "sources_unavailable",
+    "Source Session changed after version reservation": "reserved_session_changed",
+    "speaker assets failed final integrity verification": "integrity_failed",
+    "speaker asset bytes failed final integrity verification": "integrity_failed",
+    "speaker logical result failed final integrity verification": "integrity_failed",
+    "All planned parts must upload before finalization": "parts_incomplete",
+    "Publication job is being discarded or was discarded": "save_discarded"
+  };
+  error.code = codes[message] || "conflict";
   return error;
 }
 
@@ -257,6 +278,8 @@ export class AudioArchiveDomain {
       canFinalize: mayFinalize && complete,
       requiresLocalResult: mayFinalize && !complete,
       candidateFingerprint: transaction.workflow === "speaker" ? transaction.plan.recipe.candidateFingerprint : null,
+      projectState: transaction.workflow === "speaker" ? structuredClone(transaction.plan.recipe.projectState || null) : null,
+      sourceSessionRevision: transaction.workflow === "speaker" ? transaction.plan.recipe.sourceSessionRevision : null,
       sizeBytes: transaction.plan.sizeBytes,
       sha256: transaction.plan.sha256,
       parts: transaction.workflow === "speaker" ? transaction.plan.parts.map((part) => ({ ...part })) : null,
