@@ -963,6 +963,7 @@ export class AudioArchiveGateway {
     if (!response.ok) {
       const error = new Error(payload?.error || "Операция аудиоархива не выполнена.");
       error.status = response.status;
+      error.code = payload?.code;
       error.details = payload?.details;
       if (response.status === 401) this.invalidateAuthentication(error);
       throw error;
@@ -1236,11 +1237,11 @@ export class AudioArchiveGateway {
   }
 
   async saveSpeaker({ sessionId, expectedRevision, expectedDraftRevision, blob, recipe,
-    idempotencyKey = crypto.randomUUID(), signal, onPhase = () => {}, onProgress = () => {}, onStarted = () => {} }) {
+    idempotencyKey = crypto.randomUUID(), signal, onPhase = () => {}, onProgress = () => {}, onStarted = () => {}, preparedPlan = null }) {
     this.assertCanonicalSpeakerWrites();
     if (recipe?.schemaVersion !== 2) throw new Error("Новая финальная версия «Спикерская» должна ссылаться на точное неизменяемое состояние проекта.");
     onPhase("preparing");
-    const plan = await createSpeakerSavePlan(blob, recipe, this.acceptedPartSize, { idempotencyKey, signal });
+    const plan = preparedPlan || await createSpeakerSavePlan(blob, recipe, this.acceptedPartSize, { idempotencyKey, signal });
     onPhase("reserving");
     const started = await this.request(`/v1/source-sessions/${encodeURIComponent(sessionId)}/outputs/speaker/saves`, {
       method: "POST", signal, body: { schemaVersion: 1, expectedRevision, expectedDraftRevision,
@@ -1281,16 +1282,24 @@ export class AudioArchiveGateway {
     return this.request(`/v1/speaker-saves/${encodeURIComponent(transactionId)}/finalize`, { method: "POST", signal, body: { idempotencyKey } });
   }
 
-  async resumeSpeakerSave(transactionId, { blob, candidateFingerprint, signal, onProgress = () => {} } = {}) {
+  async resumeSpeakerSave(transactionId, { blob, candidateFingerprint, expectedIdentity = null, signal, onProgress = () => {} } = {}) {
     this.assertCanonicalSpeakerWrites();
     signal?.throwIfAborted();
     const job = await this.speakerSaveJob(transactionId, signal);
     signal?.throwIfAborted();
-    if (job.canFinalize) return this.finalizeSpeakerSave(transactionId, crypto.randomUUID(), signal);
+    if (expectedIdentity && (job.sessionId !== expectedIdentity.sessionId || job.workflow !== "speaker" ||
+        job.sourceSessionRevision !== expectedIdentity.sourceSessionRevision || job.sha256 !== expectedIdentity.sha256 ||
+        !job.projectState || job.projectState.sessionId !== expectedIdentity.projectState.sessionId ||
+        job.projectState.draftRevision !== expectedIdentity.projectState.draftRevision ||
+        job.projectState.stateFingerprint !== expectedIdentity.projectState.stateFingerprint)) {
+      throw new Error("Идентичность незавершённого сохранения не подтверждена.");
+    }
+    if (!expectedIdentity && job.canFinalize) return this.finalizeSpeakerSave(transactionId, crypto.randomUUID(), signal);
     if (!(blob instanceof Blob) || blob.size !== job.sizeBytes || candidateFingerprint !== job.candidateFingerprint ||
         await sha256Hex(new Uint8Array(await blob.arrayBuffer()), signal) !== job.sha256) {
       throw new Error("Для продолжения нужен точно тот же локальный результат Спикерской.");
     }
+    if (job.state === "finalized" || job.canFinalize) return this.finalizeSpeakerSave(transactionId, crypto.randomUUID(), signal);
     const accepted = new Set(job.uploadedPartNumbers || []);
     let offset = 0;
     let uploadedBytes = job.parts.filter((part) => accepted.has(part.partNumber)).reduce((sum, part) => sum + part.sizeBytes, 0);

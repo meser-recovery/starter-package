@@ -158,3 +158,25 @@ test("same-origin service login requires replay; config/data, mutations, auth-ch
   assert.equal((await app(new Request(`${ORIGIN}/v1/session`, { headers: { cookie } }))).status, 401);
   assert.equal((await app(new Request(`${ORIGIN}/internal/auth-check`, { headers: { cookie } }))).status, 401);
 });
+
+test('409 diagnostics log only a bounded reason code without request secrets', async () => {
+  const registry = new SessionRegistry({ clock: () => 1000000, maxEntries: 4 });
+  const created = createSession(SECRET, 3600, registry, 1000000);
+  const app = createApp({ config: { allowedOrigin: ORIGIN, acceptedPartBytes: 1024, sessionSigningSecret: SECRET,
+    sessionLifetimeSeconds: 3600, activeSessionLimit: 4, sharedPasswordVerifier: 'unused' },
+    domain: { getSession: async () => { throw Object.assign(new Error('private-credential-not-for-logs'), { status: 409, code: 'repository_conflict' }); } },
+    clock: () => 1000000, sessionRegistry: registry });
+  const lines = [];
+  const original = console.error;
+  console.error = line => lines.push(line);
+  try {
+    const response = await app(new Request(`${ORIGIN}/v1/source-sessions/11111111-1111-4111-8111-111111111111`, {
+      headers: { cookie: created.cookie.split(';', 1)[0], 'X-Secret-Header': 'private-header-not-for-logs' }
+    }));
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, 'repository_conflict');
+    assert.equal(lines.length, 1);
+    assert.equal(JSON.parse(lines[0]).reasonCode, 'repository_conflict');
+    assert.doesNotMatch(lines[0], /private-credential|private-header|cookie|csrf/i);
+  } finally { console.error = original; }
+});

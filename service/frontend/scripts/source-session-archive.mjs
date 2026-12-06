@@ -2,8 +2,8 @@ import { contextActions } from "./audio-actions.mjs";
 import { defaultSpeakerPayload } from "./speaker-editor-core.mjs";
 import { RECONNECT_MESSAGE, canonicalSourceDuration, localSourceContext, bindLocalPayload, projectProjection, rebaseRecordingEnd, ingestSpeakerRecoverySources, ProjectSave } from "./audio-project.mjs";
 import { eligible, parseEditorIntent, mergeSessions, recoveryPolicy, deletionImpact, pageItems, speakerRecoveryBinding,
-  createSpeakerRecoveryAttempt, recoveryContinuationRequest } from './audio-archive-core.mjs';
-import { AudioArchiveGateway, validateSessionManifest, validateSpeakerOutput, verifyLocalSourceAttachment, reconstructAnnouncementOutput, reconstructSpeakerOutput, prepareRemoteSourceBatch, remoteSourceFingerprint } from "./audio-archive-client.mjs";
+  reconcileSpeakerAttempt, terminalSpeakerAttempt, isDefiniteSpeakerReservationRejection, createSpeakerRecoveryAttempt, recoveryContinuationRequest } from './audio-archive-core.mjs';
+import { AudioArchiveGateway, createSpeakerSavePlan, validateSessionManifest, validateSpeakerOutput, verifyLocalSourceAttachment, reconstructAnnouncementOutput, reconstructSpeakerOutput, prepareRemoteSourceBatch, remoteSourceFingerprint } from "./audio-archive-client.mjs";
 import { ServiceSessionController } from "./service-session.mjs";
 import { AudioFileSelection, validateAudioSelection, recordedTimestamp, renderAudioSelection, ingestionSessionId, sameFileReferences, prepareLocalIngestionSelection } from './audio-file-selection.mjs';
 import { bindProcessorSources, setProcessorSelectionGuard, waitProcessorIdle, clearProcessorFiles, getProcessorFiles, getProcessorResult, loadProcessorFiles, updateProcessorProvenanceContext } from "./audio-processor.mjs";
@@ -52,6 +52,8 @@ const state = {
   speakerSaveController: null,
   speakerSaveTransactionId: null,
   speakerSaveSnapshot: null,
+  speakerSaveOpening: false,
+  speakerSaveAttempts: new Map(),
   speakerResumeController: null,
   speakerResumeTransactionId: null,
   speakerResumeSnapshot: null,
@@ -88,11 +90,30 @@ function userError(error, fallback) {
   if (error?.name === "AbortError") return "Операция остановлена.";
   if (error?.status === 401) return RECONNECT_MESSAGE;
   if (error?.status === 403) return "Действие отклонено проверкой Origin, CSRF или прав операции. Обновите состояние и повторите безопасно.";
-  if (error?.status === 409) return "Данные записи изменились в другом окне. Обновите архив и повторите действие.";
+  if (error?.status === 409) return ({
+    canonical_changed: "Данные записи изменились. Проверьте проект и незавершённые сохранения.",
+    repository_conflict: "Архив изменился во время записи. Проверьте незавершённые сохранения перед повтором.",
+    reserved_session_changed: "Запись изменилась после резервирования версии. Проверьте проект и незавершённое сохранение.",
+    integrity_failed: "Проверка целостности сохранения не пройдена. Сохраните локальный MP3 и проверьте незавершённую операцию.",
+    parts_incomplete: "Переданы не все части результата. Продолжите незавершённое сохранение.",
+    save_discarded: "Это сохранение уже удаляется или удалено. Проверьте состояние архива.",
+    speaker_save_active: "У записи уже есть незавершённое сохранение. Проверьте его в архиве.",
+    idempotency_mismatch: "Параметры операции не совпадают с ранее отправленными. Проверьте незавершённые сохранения.",
+    draft_changed: "Версия проекта изменилась. Проверьте проект и незавершённые сохранения.",
+    draft_mismatch: "Проект не совпадает с подготовленным результатом. Проверьте состояние проекта.",
+    provenance_stale: "Данные записи изменились после подготовки результата. Проверьте проект.",
+    source_mismatch: "Исходники не совпадают с данными результата. Проверьте запись.",
+    project_state_mismatch: "Результат не совпадает с сохранённым состоянием проекта. Проверьте проект.",
+    project_state_required: "Не найдено точное сохранённое состояние проекта. Проверьте проект.",
+    output_identity_in_use: "Идентификатор результата уже используется. Проверьте сохранённые версии.",
+    session_archived: "Запись убрана из рабочего списка. Верните её для обработки.",
+    sources_unavailable: "Исходники записи недоступны. Проверьте запись."
+  })[error.code] || "Сервер отклонил операцию из-за конфликта состояния. Проверьте запись и незавершённые сохранения.";
   if (error?.status === 413) return "Объём данных превышает допустимый предел.";
   if (error?.status === 422) return "Проверка целостности данных не пройдена. Операция остановлена без изменений.";
   if (error?.status >= 500) return "Архив временно недоступен. Повторите действие позже.";
   if (error?.userMessage) return error.userMessage;
+  if (["speaker_save_active", "speaker_save_different", "project_changed", "save_rejected"].includes(error?.code)) return error.message;
   if (error instanceof TypeError) return "Не удалось связаться со служебным сервером. Проверьте подключение к сети и повторите действие.";
   return fallback;
 }
@@ -711,12 +732,68 @@ function speakerRecipe(candidate, draft, projectState = null) {
   };
 }
 
-function openSpeakerSaveDialog() {
-  const snapshot = getSpeakerSaveState();
+async function releaseTerminalSpeakerAttempt(sessionId, expectedTransactionId = null) {
+  const attempt = state.speakerSaveAttempts.get(sessionId);
+  if (!attempt) return false;
+  const result = await terminalSpeakerAttempt(gateway, attempt);
+  if (!result.terminal || (expectedTransactionId && result.job?.transactionId !== expectedTransactionId)) return false;
+  // Keep a stale completion from deleting a newer attempt created while this read was pending.
+  if (state.speakerSaveAttempts.get(sessionId)?.key !== attempt.key) return false;
+  state.speakerSaveAttempts.delete(sessionId);
+  if (state.speakerSaveSnapshot?.key === attempt.key) {
+    state.speakerSaveSnapshot = null;
+    state.speakerSaveKey = null;
+  }
+  return true;
+}
+
+async function openSpeakerSaveDialog() {
+  if (state.speakerSaveOpening || speakerId("save-dialog").open) return;
+  state.speakerSaveOpening = true;
+  try { await prepareSpeakerSaveDialog(); }
+  catch { speakerId("archive-unavailable").textContent = "Не удалось проверить состояние сохранения. Локальный результат сохранён в этой вкладке."; }
+  finally { state.speakerSaveOpening = false; }
+}
+
+async function prepareSpeakerSaveDialog() {
+  let snapshot = getSpeakerSaveState();
   updateSpeakerSaveState(snapshot);
   if (speakerId("archive-save").disabled) return;
-  state.speakerSaveSnapshot = { session: snapshot.session, draft: snapshot.draft, projectState: snapshot.projectState, candidate: snapshot.candidate };
-  state.speakerSaveKey = crypto.randomUUID();
+  let previous = state.speakerSaveAttempts.get(snapshot.session.id);
+  if (previous && (previous.plan || previous.transactionId)) {
+    const originalSession = snapshot.session.id, originalCandidate = snapshot.candidate.candidateFingerprint;
+    const released = await releaseTerminalSpeakerAttempt(originalSession);
+    snapshot = getSpeakerSaveState();
+    if (snapshot.session?.id !== originalSession || snapshot.candidate?.candidateFingerprint !== originalCandidate || state.speakerSaveController) return;
+    if (released) {
+      let current;
+      try { current = await gateway.getSession(originalSession); }
+      catch { speakerId("archive-unavailable").textContent = "Не удалось проверить актуальную запись. Локальный результат сохранён в этой вкладке."; return; }
+      snapshot = getSpeakerSaveState();
+      if (snapshot.session?.id !== originalSession || snapshot.candidate?.candidateFingerprint !== originalCandidate || state.speakerSaveController) return;
+      updateSpeakerSession(current);
+      snapshot = getSpeakerSaveState();
+      updateSpeakerSaveState(snapshot);
+      if (speakerId("archive-save").disabled) return;
+    }
+    previous = state.speakerSaveAttempts.get(originalSession);
+  }
+  if (previous && (previous.candidate.candidateFingerprint !== snapshot.candidate.candidateFingerprint ||
+      previous.candidate.sha256 !== snapshot.candidate.sha256 || previous.projectState.stateFingerprint !== snapshot.projectState.stateFingerprint)) {
+    if (previous.plan || previous.transactionId) {
+      speakerId("archive-unavailable").textContent = "Сначала проверьте незавершённое сохранение предыдущего результата в архиве.";
+      return;
+    }
+    previous = null;
+  }
+  if (!previous) {
+    previous = { session: structuredClone(snapshot.session), draft: structuredClone(snapshot.draft),
+      projectState: structuredClone(snapshot.projectState), candidate: { ...structuredClone({ ...snapshot.candidate, blob: null }), blob: snapshot.candidate.blob },
+      key: crypto.randomUUID() };
+    state.speakerSaveAttempts.set(snapshot.session.id, previous);
+  }
+  state.speakerSaveSnapshot = previous;
+  state.speakerSaveKey = previous.key;
   speakerId("save-source").textContent = `${snapshot.session.title} · ${formatDate(snapshot.session.recordedAt)}`;
   speakerId("save-result").textContent = `${snapshot.candidate.presentationFilename} · MP3 · ${formatBytes(snapshot.candidate.sizeBytes)}`;
   speakerId("save-version").textContent = `Следующая версия будет зарезервирована сервером (сейчас ожидается Версия ${snapshot.session.workflows.speaker.nextVersion})`;
@@ -734,8 +811,8 @@ async function submitSpeakerSave(event) {
     speakerId("save-status").textContent = "Состояние результата изменилось. Закройте подтверждение и проверьте причину рядом с кнопкой сохранения.";
     return;
   }
-  const immutable = { session: structuredClone(snapshot.session), draft: structuredClone(snapshot.draft),
-    candidate: { ...structuredClone({ ...snapshot.candidate, blob: null }), blob: snapshot.candidate.blob } };
+  const immutable = { ...snapshot, session: structuredClone(snapshot.session), draft: structuredClone(snapshot.draft),
+    projectState: structuredClone(snapshot.projectState), candidate: { ...structuredClone({ ...snapshot.candidate, blob: null }), blob: snapshot.candidate.blob } };
   state.speakerSaveController = new AbortController();
   state.speakerSaveTransactionId = null;
   setSpeakerSaveLocked(true);
@@ -743,20 +820,45 @@ async function submitSpeakerSave(event) {
   speakerId("save-cancel").textContent = "Отменить передачу";
   speakerId("save-progress").hidden = false;
   speakerId("save-progress").value = 0;
-  let completed = false;
+  let completed = false, savePhase = null;
   try {
     const phaseText = { preparing: "Подготовка точных частей результата…", reserving: "Резервирование версии…",
       uploading: "Передача частей…", verifying: "Проверка целостности и финализация…", saved: "Сохранено." };
-    const result = await gateway.saveSpeaker({
+    speakerId("save-status").textContent = "Проверка незавершённых сохранений…";
+    const { job } = await reconcileSpeakerAttempt(gateway, immutable);
+    let result;
+    if (job) {
+      immutable.transactionId = job.transactionId;
+      state.speakerSaveAttempts.set(immutable.session.id, immutable);
+      state.speakerSaveTransactionId = job.transactionId;
+      speakerId("save-version").textContent = `Версия ${job.reservedVersion}`;
+      speakerId("save-status").textContent = `Продолжение Версии ${job.reservedVersion}: проверка результата…`;
+      result = await gateway.resumeSpeakerSave(job.transactionId, {
+        blob: immutable.candidate.blob, candidateFingerprint: immutable.candidate.candidateFingerprint,
+        expectedIdentity: { sessionId: immutable.session.id, projectState: immutable.projectState,
+          sourceSessionRevision: immutable.candidate.sourceSessionRevision, sha256: immutable.candidate.sha256 },
+        signal: state.speakerSaveController.signal,
+        onProgress: ({ uploadedParts, totalParts, reservedVersion }) => {
+          speakerId("save-status").textContent = `Версия ${reservedVersion}: передано частей ${uploadedParts} из ${totalParts}.`;
+        }
+      });
+    } else {
+      const recipe = speakerRecipe(immutable.candidate, immutable.draft, immutable.projectState);
+      immutable.plan ||= await createSpeakerSavePlan(immutable.candidate.blob, recipe, gateway.acceptedPartSize,
+        { idempotencyKey: state.speakerSaveKey, signal: state.speakerSaveController.signal });
+      state.speakerSaveSnapshot = immutable;
+      result = await gateway.saveSpeaker({
       sessionId: immutable.session.id,
       expectedRevision: immutable.session.revision,
       expectedDraftRevision: immutable.draft.draftRevision,
       blob: immutable.candidate.blob,
-      recipe: speakerRecipe(immutable.candidate, immutable.draft, snapshot.projectState),
+      recipe, preparedPlan: immutable.plan,
       idempotencyKey: state.speakerSaveKey,
       signal: state.speakerSaveController.signal,
-      onPhase: (phase) => { speakerId("save-status").textContent = phaseText[phase]; },
+      onPhase: (phase) => { savePhase = phase; speakerId("save-status").textContent = phaseText[phase]; },
       onStarted: (job) => {
+        immutable.transactionId = job.transactionId;
+        state.speakerSaveAttempts.set(immutable.session.id, immutable);
         state.speakerSaveTransactionId = job.transactionId;
         speakerId("save-version").textContent = `Версия ${job.reservedVersion}`;
       },
@@ -764,7 +866,8 @@ async function submitSpeakerSave(event) {
         speakerId("save-progress").value = Math.min(95, Math.round(uploadedBytes / totalBytes * 100));
         speakerId("save-status").textContent = `Версия ${reservedVersion}: передано частей ${uploadedParts} из ${totalParts}.`;
       }
-    });
+      });
+    }
     speakerId("save-progress").value = 100;
     speakerId("save-status").textContent = `Версия ${result.output.version} сохранена в архиве «Спикерская».`;
     const updated = await gateway.getSession(immutable.session.id);
@@ -776,6 +879,11 @@ async function submitSpeakerSave(event) {
     setTimeout(() => speakerId("save-dialog").close(), 600);
   } catch (error) {
     const transactionId = state.speakerSaveTransactionId;
+    if (savePhase === "reserving" && !transactionId) {
+      if (isDefiniteSpeakerReservationRejection(error) && !immutable.uncertainReservation) immutable.definiteReservationRejection = error.code;
+      else { immutable.uncertainReservation = true; delete immutable.definiteReservationRejection; }
+    }
+    if (error?.status === 409) immutable.rejected = error.code || "conflict";
     if (error?.name === "AbortError" && transactionId) {
       try { await gateway.cancelSpeakerSave(transactionId); } catch { /* authoritative read below */ }
     }
@@ -790,7 +898,7 @@ async function submitSpeakerSave(event) {
     } else if (!transactionId) {
       speakerId("save-status").textContent = error?.name === "AbortError" ?
         "Передача остановлена до подтверждённого резервирования версии." :
-        `${userError(error, "Не удалось начать сохранение.")} Сервер не подтвердил резервирование версии.`;
+        `${userError(error, "Не удалось начать сохранение. Проверьте состояние операции.")} Проверьте незавершённые сохранения перед повтором.`;
     } else if (authoritative.known) {
       speakerId("save-status").textContent = error?.name === "AbortError" ?
         `Передача Версии ${authoritative.job.reservedVersion} остановлена. Она доступна для продолжения или явного удаления.` :
@@ -801,6 +909,8 @@ async function submitSpeakerSave(event) {
   } finally {
     state.speakerSaveController = null;
     state.speakerSaveSnapshot = completed ? null : immutable;
+    if (completed) state.speakerSaveAttempts.delete(immutable.session.id);
+    else state.speakerSaveAttempts.set(immutable.session.id, immutable);
     setSpeakerSaveLocked(false);
     speakerId("save-submit").disabled = completed;
     speakerId("save-cancel").disabled = false;
@@ -1542,11 +1652,20 @@ async function recover(operation, action) {
     if (!same(rechecked.transactions.find(t => t.transactionId === operation.transactionId))) throw Object.assign(new Error("Состояние операции изменилось"), { status: 409 });
     if (!currentContext()) return;
     await gateway.recoverIncomplete(operation.transactionId, action);
+    if (operation.kind === "publication" && operation.workflow === "speaker") {
+      await releaseTerminalSpeakerAttempt(operation.sessionId, operation.transactionId);
+      if (currentContext()) updateSpeakerSession(await gateway.getSession(operation.sessionId));
+    }
     if (!currentContext()) return;
     await refreshSessions();
     if (!currentContext()) return;
+    await showIncomplete();
   } catch (error) {
     if (!currentContext()) return;
+    if (operation.kind === "publication" && operation.workflow === "speaker" &&
+        await releaseTerminalSpeakerAttempt(operation.sessionId, operation.transactionId)) {
+      try { updateSpeakerSession(await gateway.getSession(operation.sessionId)); await showIncomplete(); return; } catch { /* Show the unconfirmed read below. */ }
+    }
     byId("recovery-list").textContent = userError(error, "Не удалось восстановить незавершённую операцию.");
     if (error.status === 401) onGatewayError(error, "", null);
   }
@@ -1557,8 +1676,9 @@ async function resumeSpeakerIncomplete(transaction) {
     renderSpeakerResumeStatus(state.speakerResumeStatus || "Продолжение передачи уже выполняется.", state.speakerResumeCancellable);
     return;
   }
-  const candidate = getSpeakerSaveState().candidate;
-  if (!candidate) {
+  const recoveryState = getSpeakerSaveState();
+  const candidate = recoveryState.candidate;
+  if (!candidate || !recoveryState.projectState) {
     byId("recovery-list").textContent = "Локальный результат незавершённого сохранения отсутствует в этой вкладке. Его нельзя заменить новой обработкой. Проверьте доступные действия у этой записи в аудиоархиве.";
     return;
   }
@@ -1580,11 +1700,14 @@ async function resumeSpeakerIncomplete(transaction) {
     await gateway.resumeSpeakerSave(immutable.transaction.transactionId, {
       blob: immutable.candidate.blob,
       candidateFingerprint: immutable.candidate.candidateFingerprint,
+      expectedIdentity: { sessionId: immutable.candidate.sessionId, projectState: recoveryState.projectState,
+        sourceSessionRevision: immutable.candidate.sourceSessionRevision, sha256: immutable.candidate.sha256 },
       signal: state.speakerResumeController.signal,
       onProgress: ({ uploadedParts, totalParts, reservedVersion }) => {
         renderSpeakerResumeStatus(`Версия ${reservedVersion}: продолжение передачи, частей ${uploadedParts} из ${totalParts}.`, true);
       }
     });
+    await releaseTerminalSpeakerAttempt(immutable.candidate.sessionId, immutable.transaction.transactionId);
     const updated = await gateway.getSession(immutable.candidate.sessionId);
     updateSpeakerSession(updated);
     await refreshSessions();
@@ -1595,6 +1718,7 @@ async function resumeSpeakerIncomplete(transaction) {
     }
     const authoritative = await reconcileSpeakerSave(immutable.transaction.transactionId, immutable.candidate.sessionId);
     if (authoritative.finalized) {
+      await releaseTerminalSpeakerAttempt(immutable.candidate.sessionId, immutable.transaction.transactionId);
       renderSpeakerResumeStatus(`Версия ${authoritative.job.reservedVersion} уже сохранена в архиве «Спикерская».`);
     } else if (authoritative.known) {
       const exactMismatch = /точно тот же локальный результат|не совпадает с планом/.test(error?.message || "");

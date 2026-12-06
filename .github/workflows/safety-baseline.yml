@@ -171,6 +171,43 @@ jobs:
           gateway/audio-archive/deploy/recovery/synthetic-docker-restore-rehearsal.sh
           MESER_S12_RECOVERY_SYNTHETIC_TEST=true gateway/audio-archive/deploy/recovery/synthetic-docker-restore-rehearsal.sh
 
+  speaker-save-regressions:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.7.0'
+      - name: Install browser test dependency
+        run: pip install -r requirements-test.txt
+      - name: Prefer configured canonical Ubuntu mirror
+        run: |
+          sudo python3 - <<'PYMIRROR'
+          from pathlib import Path
+          path = Path('/etc/apt/apt-mirrors.txt')
+          lines = path.read_text().splitlines()
+          priorities = {'https://archive.ubuntu.com/ubuntu/': 1, 'http://azure.archive.ubuntu.com/ubuntu/': 2}
+          canonical = 'https://archive.ubuntu.com/ubuntu/'
+          assert sum(bool(line.split()) and line.split()[0] == canonical for line in lines) == 1, 'Expected configured official Ubuntu fallback'
+          for index, line in enumerate(lines):
+              fields = line.split()
+              if fields and fields[0] in priorities:
+                  fields = [field for field in fields if not field.startswith('priority:')]
+                  fields.append('priority:' + str(priorities[fields[0]]))
+                  lines[index] = ' '.join(fields)
+          path.write_text('\n'.join(lines) + '\n')
+          PYMIRROR
+      - name: Install Chromium
+        run: python3 -m playwright install --with-deps chromium
+      - name: Run isolated Speaker save retry and recovery regressions
+        run: python3 -u tests/safety/speaker_save_retry_smoke.py
+
   production-safety:
     if: github.event_name == 'push' || github.event_name == 'schedule'
     runs-on: ubuntu-latest

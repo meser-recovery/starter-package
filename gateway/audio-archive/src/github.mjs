@@ -169,6 +169,7 @@ export class GitHubArchiveRepository {
     if (currentHead !== expectedHead) {
       const error = new Error("Canonical state changed; reload and retry");
       error.status = 409;
+      error.code = "repository_conflict";
       throw error;
     }
     const pendingFiles = { ...files };
@@ -204,6 +205,7 @@ export class GitHubArchiveRepository {
       if (error instanceof GitHubError && [409, 422].includes(error.status)) {
         const conflict = new Error("Canonical state changed; reload and retry");
         conflict.status = 409;
+        conflict.code = "repository_conflict";
         throw conflict;
       }
       throw error;

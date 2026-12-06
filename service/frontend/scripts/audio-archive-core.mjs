@@ -1,4 +1,4 @@
-import { isUuid, validateSessionManifest } from './audio-archive-client.mjs';
+import { isUuid, sha256Hex, validateSessionManifest } from './audio-archive-client.mjs';
 
 export const workflows = Object.freeze({ announcement: 'Анонс-мейкер', speaker: 'Спикерская' });
 const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -30,6 +30,90 @@ export function speakerRecoveryBinding(operation, context = {}) {
     (!operation.candidateFingerprint || candidate.candidateFingerprint === operation.candidateFingerprint));
   return { belongs, exactCandidate };
 }
+export async function speakerAttemptTransactionId(attempt) {
+  if (attempt.transactionId) return attempt.transactionId;
+  if (!attempt.plan || !attempt.key) return null;
+  const hex = (await sha256Hex(`publication:speaker:${attempt.session.id}:${attempt.key}`)).slice(0, 32).split('');
+  hex[12] = '5'; hex[16] = ['8', '9', 'a', 'b'][Number.parseInt(hex[16], 16) & 3];
+  return `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex.slice(12, 16).join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20).join('')}`;
+}
+
+function speakerJobMatchesAttempt(job, attempt) {
+  const { session, draft, projectState, candidate } = attempt;
+  const linked = job?.projectState;
+  return Boolean(job?.sessionId === session.id && job.workflow === 'speaker' &&
+    job.candidateFingerprint === candidate.candidateFingerprint && job.sizeBytes === candidate.sizeBytes && job.sha256 === candidate.sha256 &&
+    job.sourceSessionRevision === candidate.sourceSessionRevision && linked && linked.sessionId === projectState.sessionId &&
+    linked.draftRevision === draft.draftRevision && linked.stateFingerprint === projectState.stateFingerprint);
+}
+
+// Only these structured reservation responses are emitted before the server commits
+// a reservation. A prior uncertain submission of this key remains uncertain.
+const definiteReservationRejections = new Set([
+  'canonical_changed', 'repository_conflict', 'speaker_save_active', 'draft_changed',
+  'provenance_stale', 'source_mismatch', 'draft_mismatch', 'project_state_mismatch',
+  'project_state_required', 'output_identity_in_use', 'session_archived', 'sources_unavailable'
+]);
+export function isDefiniteSpeakerReservationRejection(error) {
+  return error?.status === 409 && definiteReservationRejections.has(error.code);
+}
+
+async function rejectedAttemptHasNoConsequences(gateway, attempt, id) {
+  if (!definiteReservationRejections.has(attempt.definiteReservationRejection) || attempt.uncertainReservation || attempt.transactionId) return false;
+  try {
+    const before = await gateway.listAttention({ refresh: true });
+    try { await gateway.speakerSaveJob(id); return false; }
+    catch (error) { if (error?.status !== 404) return false; }
+    const after = await gateway.listAttention({ refresh: true });
+    const active = result => result.transactions.some(item => item.kind === 'publication' && item.workflow === 'speaker' && item.sessionId === attempt.session.id);
+    return Boolean(before.snapshot && before.snapshot === after.snapshot && !active(before) && !active(after));
+  } catch { return false; }
+}
+
+// A missing or unreadable job is ambiguous: a reservation may still be in flight.
+export async function terminalSpeakerAttempt(gateway, attempt) {
+  const id = await speakerAttemptTransactionId(attempt);
+  if (!id) return { terminal: false, unstarted: true };
+  let job;
+  try { job = await gateway.speakerSaveJob(id); }
+  catch (error) {
+    if (error?.status === 404 && await rejectedAttemptHasNoConsequences(gateway, attempt, id)) return { terminal: true, rejected: true };
+    return { terminal: false, unknown: true };
+  }
+  if (job.transactionId !== id || !speakerJobMatchesAttempt(job, attempt)) return { terminal: false, unknown: true };
+  return { terminal: ['finalized', 'discarded'].includes(job.state), job };
+}
+
+// Reconcile with canonical attention and job records before starting a save.
+export async function reconcileSpeakerAttempt(gateway, attempt) {
+  const { session, draft, candidate } = attempt;
+  let own = null;
+  const id = await speakerAttemptTransactionId(attempt);
+  if (id) {
+    try { own = await gateway.speakerSaveJob(id); } catch (error) { if (error.status !== 404) throw error; }
+  }
+  const attention = await gateway.listAttention({ refresh: true });
+  const active = attention.transactions.filter(item => item.kind === 'publication' && item.workflow === 'speaker' && item.sessionId === session.id);
+  if (active.length > 1) throw Object.assign(new Error('Обнаружено несколько незавершённых сохранений. Проверьте операции в архиве.'), { code: 'speaker_save_active' });
+  const current = await gateway.getSession(session.id);
+  if (own || active.length) {
+    if (own && active.length && own.transactionId !== active[0].transactionId) throw Object.assign(new Error('Обнаружено другое незавершённое сохранение. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
+    const job = own || await gateway.speakerSaveJob(active[0].transactionId);
+    if (!speakerJobMatchesAttempt(job, attempt) || !['uploading', 'cancelled', 'finalizing', 'finalized'].includes(job.state)) {
+      throw Object.assign(new Error('Незавершённое сохранение относится к другому результату или его идентичность не подтверждена. Проверьте операции в архиве.'), { code: 'speaker_save_different' });
+    }
+    if (job.state !== 'finalized' && (current.revision !== job.reservedSessionRevision || current.workflows.speaker.currentDraft?.revision !== draft.draftRevision)) {
+      throw Object.assign(new Error('Запись или проект изменились после резервирования. Проверьте состояние проекта и незавершённое сохранение.'), { code: 'project_changed' });
+    }
+    return { job };
+  }
+  if (current.revision !== session.revision || current.workflows.speaker.currentDraft?.revision !== draft.draftRevision) {
+    throw Object.assign(new Error('Запись или проект изменились. Проверьте актуальное состояние и незавершённые сохранения.'), { code: 'project_changed' });
+  }
+  if (attempt.rejected && !['canonical_changed', 'repository_conflict'].includes(attempt.rejected)) throw Object.assign(new Error('Сервер отклонил сохранение. Проверьте причину отказа и состояние архива перед новым действием.'), { code: 'save_rejected' });
+  return { job: null };
+}
+
 export function createSpeakerRecoveryAttempt(session, work, keyFactory = () => crypto.randomUUID()) {
   return { session: structuredClone(session), work, files: null, target: null, controller: null,
     ingestionKey: keyFactory(), continuationKey: keyFactory(), continuationRequest: null };
