@@ -109,9 +109,11 @@ test("last subscriber cancellation removes temporary source and publishes no cac
   }) });
 });
 
-test("generation failure and abort both permit a clean retry without stale cache", async () => {
+test("generation failure and abort both permit a clean retry without stale cache", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "meser-waveform-retry-"));
   const { parts, source } = fixture(); let attempt = 0;
+  let notifySecondStart;
+  const secondStarted = new Promise(resolve => { notifySecondStart = resolve; });
   const service = new WaveformService({ cacheDir: directory, resolveSource: async () => source,
     openPart: async assetId => new Response(parts[assetId - 1], { headers: { "Content-Length": String(parts[assetId - 1].length) } }),
     generate: async ({ signal }) => {
@@ -120,6 +122,7 @@ test("generation failure and abort both permit a clean retry without stale cache
       if (attempt === 2) await new Promise((_resolve, reject) => {
         if (signal.aborted) return reject(Object.assign(new Error("cancelled"), { name: "AbortError" }));
         signal.addEventListener("abort", () => reject(Object.assign(new Error("cancelled"), { name: "AbortError" })), { once: true });
+        notifySecondStart();
       });
       return { durationSeconds: 3747.648, body: Buffer.alloc(WAVEFORM_BODY_BYTES) };
     } });
@@ -127,7 +130,7 @@ test("generation failure and abort both permit a clean retry without stale cache
   try {
     await assert.rejects(service.get(SESSION, BLOB), error => error.name === "WaveformError" && error.stage === "exec");
     const controller = new AbortController(); const aborted = service.get(SESSION, BLOB, controller.signal);
-    await new Promise(resolve => setTimeout(resolve, 5)); controller.abort();
+    await secondStarted; controller.abort();
     await assert.rejects(aborted, error => error.name === "AbortError");
     await new Promise(resolve => setTimeout(resolve, 10));
     const retried = await service.get(SESSION, BLOB);

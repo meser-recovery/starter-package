@@ -19,6 +19,14 @@ mv "$output/meser-service-s10a-${source_sha}.tar.gz" "$output/meser-service-sour
 printf '%s  %s\n' "$source_hash" meser-service-source.tar.gz >"$output/meser-service-source.tar.gz.sha256"
 rm "$output/meser-service-s10a-${source_sha}.tar.gz.sha256" "$output/meser-service-s10a-${source_sha}.tar.gz.source-sha" "$output/meser-service-s10a-${source_sha}.tar.gz.source-tree"
 
+snapshot_prepare=gateway/audio-archive/tools/prepare-ffmpeg-snapshot.sh
+snapshot_cache=gateway/audio-archive/.ffmpeg-snapshot/snapshot.tar.gz
+if [[ -f "$snapshot_cache" && ! -L "$snapshot_cache" ]]; then
+  "$snapshot_prepare" --from-file "$snapshot_cache"
+else
+  "$snapshot_prepare"
+fi
+
 gateway_tag="meser-service-gateway:${source_sha}"
 caddy_tag="meser-service-caddy:${source_sha}"
 docker build --pull=false --build-arg "SOURCE_SHA=$source_sha" -t "$gateway_tag" gateway/audio-archive

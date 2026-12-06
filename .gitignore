@@ -4,3 +4,4 @@ gateway/audio-archive/node_modules/
 gateway/audio-archive/.env
 gateway/audio-archive/.env.*
 gateway/audio-archive/coverage/
+gateway/audio-archive/.ffmpeg-snapshot/
